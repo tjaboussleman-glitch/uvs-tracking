@@ -11,6 +11,10 @@ nexus.json     raw nexus_query result (or a list of load objects) for client 284
                origin{place region_code appointment_at appointment_timezone arrived_at departed_at completed_at}
                destination{place region_code appointment_at appointment_timezone arrived_at completed_at}
 itracker.json  {"<nexus load id>": <raw itracker LoadLiveTracking result>} for FTL loads (optional)
+pods/          optional folder of POD PDFs named <nexus load id>.pdf (--pods): each is encrypted to pod/<id>.enc next to
+               the output JSON and offered as "Download POD" on the dashboard; remembered in the state once added
+share.json     {"<nexus load id>": {"tracker_id": "<itracker load tracker id>", "token": "<share token>", "delete_at": null|"Y-m-d H:i:s"}}
+               from itracker loadTracker(id){ share_tokens{token delete_at} } - adds the "Live truck tracking" link (optional)
 carrier_status.json  the carrier-website tracking file ({"rows":[...]}) - pass ONLY on the daily LTL run
 state.json     previous state (keeps LTL carrier data between daily runs)
 """
@@ -99,6 +103,38 @@ def pick_tracker(raw):
     for t in arr:
         if any((d.get("pivot") or {}).get("is_tracking") for d in (t.get("drivers") or [])): return t
     return arr[0]
+
+SHARE_BASE = "https://itracker.tiltgroup.com/shared-load/"
+def share_link(s):
+    """Public iTracker share link, or '' when missing/expired/malformed."""
+    if not s: return ''
+    tid, tok = str(s.get("tracker_id") or ''), str(s.get("token") or '')
+    if not re.fullmatch(r'\d+', tid) or not re.fullmatch(r'[0-9a-fA-F-]{20,64}', tok): return ''
+    exp = p_dt(s.get("delete_at"))
+    if exp and exp < datetime.now(timezone.utc).replace(tzinfo=None): return ''
+    return f"{SHARE_BASE}{tid}?token={tok}"
+
+# Public PRO tracking pages (same ones the daily carrier-tracking task reads). Used only when the
+# carrier file has no track_url for the load. Keys are matched against the Nexus carrier name.
+CARRIER_TRACK = [
+    (r'\bXPO\b', lambda p: f"https://ext-web.ltl-xpo.com/public-app/shipments?referenceNumber={p}"),
+    (r'TFORCE', lambda p: f"https://www.tforcefreight.com/ltl/apps/Tracking?proNumbers={p}"),
+    (r'\bSAIA\b', lambda p: f"https://www.saia.com/track/details;pro={p}"),
+    (r'OLD DOMINION|\bODFL\b', lambda p: f"https://www.odfl.com/us/en/tools/trace-track-ltl-freight/trace.html?proNumbers={p.zfill(11)}"),
+    (r'\bABF\b|ARCBEST', lambda p: f"https://arcb.com/tools/tracking.html#/{p}"),
+    (r'FEDEX', lambda p: f"https://www.fedexfreight.com/fedextrack/summary?trknbr={p}"),
+    (r'AVERITT', lambda p: f"https://tools.averitt.com/tracking/trackLTLById?toolTab=track&serviceType=LTL&searchType=LTL&trackPro={p}"),
+    (r'ROAD ?RUNNER', lambda p: f"https://freight.rrts.com/Tools/Tracking/Pages/MultipleResults.aspx?PROS={p}"),
+]
+def carrier_link(l, c, pro):
+    u = (c or {}).get("track_url") or ''
+    if u.startswith("https://"): return u
+    pro = re.sub(r'\D', '', pro or '')
+    name = ((l.get("carrier") or {}).get("name") or '').upper()
+    if not pro: return ''
+    for pat, f in CARRIER_TRACK:
+        if re.search(pat, name): return f(pro)
+    return ''
 
 def ftl_row(l, trk):
     o, d = l.get("origin") or {}, l.get("destination") or {}
@@ -225,6 +261,29 @@ def enc_dump(obj, path, pw):
     b = lambda x: base64.b64encode(x).decode()
     json.dump({"v": 1, "iter": ITER, "salt": b(salt), "iv": b(iv), "ct": b(ct)}, open(path, "w"))
 
+def enc_dump_bytes(data, path, pw):
+    """Encrypt a file (e.g. a POD PDF) in the same format; the page decrypts it on download."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt, iv = os.urandom(16), os.urandom(12)
+    ct = AESGCM(_key(pw, salt)).encrypt(iv, data, None)
+    b = lambda x: base64.b64encode(x).decode()
+    json.dump({"v": 1, "iter": ITER, "salt": b(salt), "iv": b(iv), "ct": b(ct)}, open(path, "w"))
+
+def add_pods(folder, out_dir, pw, pods):
+    """Encrypt <load id>.pdf files from folder into out_dir/pod/<load id>.enc; returns updated pods map."""
+    if not folder: return pods
+    if not pw: sys.exit("--pods needs --key-env: POD files are only published encrypted")
+    os.makedirs(os.path.join(out_dir, "pod"), exist_ok=True)
+    for f in sorted(os.listdir(folder)):
+        m = re.fullmatch(r'(\d+)\.pdf', f, re.I)
+        if not m: continue
+        data = open(os.path.join(folder, f), "rb").read()
+        if not data.startswith(b"%PDF"): print(f"skipping {f}: not a PDF"); continue
+        rel = f"pod/{m.group(1)}.enc"
+        enc_dump_bytes(data, os.path.join(out_dir, rel), pw)
+        pods[m.group(1)] = {"f": rel}
+    return pods
+
 def enc_load(path, pw):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     e = json.load(open(path)); d = lambda k: base64.b64decode(e[k])
@@ -250,8 +309,14 @@ def build(args):
         for r in json.load(open(args.carrier)).get("rows", []): carrier[str(r["load_id"])] = r
     prev = (enc_load(args.state, pw) if pw else json.load(open(args.state))) if args.state and os.path.exists(args.state) else {}
     prev_ltl = prev.get("ltl", {})
+    share = dict(prev.get("ftl_share", {}))
+    if args.share:
+        for k, v in json.load(open(args.share)).items():
+            if v and v.get("token"): share[str(k)] = v
     now = datetime.now(timezone.utc)
+    pods = add_pods(args.pods, os.path.dirname(os.path.abspath(args.out_json or args.out_state)), pw, dict(prev.get("pods", {})))
     rows, new_ltl = [], {}
+    seen_ids = {str(x) for x in seen}
     for l in loads:
         lid = str(l["id"])
         mode = ((l.get("freight_transportation_mode") or {}).get("abbreviation") or '').upper()
@@ -259,6 +324,7 @@ def build(args):
         if args.modes and mode not in args.modes.split(","): continue
         if mode == "FTL":
             r = ftl_row(l, pick_tracker(trk.get(lid)) if trk.get(lid) else None)
+            r["track"] = share_link(share.get(lid))
         else:
             if (prev_ltl.get(lid) or {}).get("status") == "Delivered":
                 r = prev_ltl[lid]  # frozen once delivered
@@ -268,6 +334,9 @@ def build(args):
                 r = prev_ltl[lid]
             else:
                 r = ltl_from_nexus(l)
+            r = dict(r)
+            r["track"] = carrier_link(l, carrier.get(lid), r.get("pro") or l.get("proNumber")) if lid in carrier else \
+                         (r.get("track") or carrier_link(l, None, r.get("pro") or l.get("proNumber")))
             new_ltl[lid] = r
         if args.delivered_hours and r["status"] == "Delivered":
             dd = r["delivery"].get("date")
@@ -277,13 +346,15 @@ def build(args):
             if done and done < datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=args.delivered_hours): continue
         rows.append({"id": lid, "mode": mode, "status": r["status"], "late": bool(r.get("late")), "pro": r.get("pro") or l.get("proNumber") or '',
                      "bol": l.get("bolNumber") or '', "po": po_of(l), "origin": city(l.get("origin")),
-                     "dest": city(l.get("destination")), "pickup": r["pickup"], "delivery": r["delivery"]})
+                     "dest": city(l.get("destination")), "pickup": r["pickup"], "delivery": r["delivery"],
+                     "track": r.get("track", ''), "pod": (pods.get(lid) or {}).get("f", '')})
     rows.sort(key=lambda r: (STATUS_ORDER.index(r["status"]) if r["status"] in STATUS_ORDER else 5,
                              (r["delivery"].get("date") or '9999') if r["status"] != "Delivered" else '',
                              -(datetime.strptime(r["delivery"]["date"], '%Y-%m-%d %H:%M').timestamp()) if r["status"] == "Delivered" and r["delivery"].get("date") else 0))
     state = {"updated": now.strftime('%Y-%m-%dT%H:%M:%SZ'),
              "ltl_checked": (ltl_label(carrier, now) if args.carrier else prev.get("ltl_checked", "")),
-             "ftl_checked": now.strftime('%Y-%m-%dT%H:%M:%SZ'), "ltl": new_ltl, "rows": rows}
+             "ftl_checked": now.strftime('%Y-%m-%dT%H:%M:%SZ'), "ltl": new_ltl, "rows": rows,
+             "ftl_share": {k: v for k, v in share.items() if share_link(v) and k in seen_ids}, "pods": pods}
     if args.out_xlsx: write_xlsx(state, args.out_xlsx)
     if args.out_json: write_json(state, args.out_json, pw)
     state.pop("rows")
@@ -314,7 +385,8 @@ def write_json(state, path, pw=None):
     out = {"ftl_checked": state.get("ftl_checked", ""), "ltl_checked": state.get("ltl_checked", ""), "rows": []}
     for r in state["rows"]:
         out["rows"].append({"status": r["status"], "mode": r["mode"], "pro": r["pro"], "bol": r["bol"], "po": r["po"],
-                            "origin": r["origin"], "dest": r["dest"], "pu": label(r["pickup"]), "del": label(r["delivery"]), "late": r.get("late", False)})
+                            "origin": r["origin"], "dest": r["dest"], "pu": label(r["pickup"]), "del": label(r["delivery"]), "late": r.get("late", False),
+                            "track": r.get("track", ''), "pod": r.get("pod", '')})
     if pw: enc_dump(out, path, pw)
     else: json.dump(out, open(path, "w"), separators=(",", ":"))
 
@@ -388,6 +460,8 @@ def write_xlsx(state, path):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--nexus", required=True); ap.add_argument("--itracker"); ap.add_argument("--carrier")
+    ap.add_argument("--share", help="share.json: iTracker share tokens per FTL load")
+    ap.add_argument("--pods", help="folder of POD PDFs named <load id>.pdf to encrypt and publish")
     ap.add_argument("--state"); ap.add_argument("--out-state", required=True); ap.add_argument("--out-xlsx"); ap.add_argument("--out-json")
     ap.add_argument("--modes", help="comma list of modes to include, e.g. FTL")
     ap.add_argument("--ref", help="reference type name(s) shown in the PO column, e.g. 'DHL Shipment ID'")
